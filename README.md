@@ -1,0 +1,480 @@
+# HAAuthKit
+
+Sign a user in to [Home Assistant](https://www.home-assistant.io/) and keep them signed in.
+
+This is the login and token layer of the
+[Home Assistant app for Apple platforms](https://github.com/home-assistant/iOS), as a Swift package
+with no dependencies. It knows nothing about that app, so any project can add it as is.
+
+- [Requirements](#requirements)
+- [Adding it to a project](#adding-it-to-a-project)
+- [Quick start](#quick-start)
+- [Step by step](#step-by-step): [the client](#1-describe-your-app), [the login page](#2-show-the-login-page),
+  [the tokens](#3-exchange-the-code-and-keep-the-tokens), [signed requests](#4-sign-requests),
+  [logging in again](#5-when-the-user-has-to-log-in-again), [signing out](#6-signing-out)
+- [Using it with HAKit](#using-it-with-hakit)
+- [Showing the frontend in a web view](#showing-the-frontend-in-a-web-view)
+- [Fitting it into an existing app](#fitting-it-into-an-existing-app)
+- [API at a glance](#api-at-a-glance)
+- [Errors](#errors)
+- [Tests](#tests)
+
+## Requirements
+
+| Product | What it gives you | Platforms |
+|---------|-------------------|-----------|
+| `HAAuthKit` | The login address, the token endpoint (exchange, refresh, revoke), token storage, and a token manager that hands out a valid access token | iOS 16, macOS 13, tvOS 16, watchOS 9, visionOS 1 |
+| `HAAuthKitUI` | The login page in a web view, as a SwiftUI view | iOS, Mac Catalyst, macOS, visionOS (the platforms that have WebKit) |
+
+Swift 5.9 or newer. Foundation, Security and CryptoKit only; `HAAuthKitUI` adds SwiftUI and
+WebKit.
+
+## Adding it to a project
+
+**In Xcode:** File › Add Package Dependencies…, enter `https://github.com/bgoncal/HAAuthKit`, and add
+the products your target needs.
+
+**In a `Package.swift`:**
+
+```swift
+dependencies: [
+    .package(url: "https://github.com/bgoncal/HAAuthKit.git", from: "0.1.0"),
+],
+targets: [
+    .target(name: "MyApp", dependencies: [
+        .product(name: "HAAuthKit", package: "HAAuthKit"),
+        .product(name: "HAAuthKitUI", package: "HAAuthKit"),
+    ]),
+]
+```
+
+A target without a user interface (a watch app, a widget, a command-line tool) needs only
+`HAAuthKit`.
+
+## Quick start
+
+Everything an app needs, in one place: log in, keep the tokens in the Keychain, sign requests, and
+show the login again when the session ends.
+
+```swift
+import HAAuthKit
+import HAAuthKitUI
+import SwiftUI
+
+@MainActor
+final class HomeAssistantSession: ObservableObject {
+    static let client = HAAuthClient(
+        clientID: "https://example.com/myapp",
+        redirectURI: "myapp://auth-callback"
+    )
+
+    let serverURL: URL
+    let tokens: HATokenManager
+    @Published var needsLogin: Bool
+
+    init(serverURL: URL) {
+        self.serverURL = serverURL
+        let store = HAKeychainTokenStore(service: "com.example.myapp", account: serverURL.absoluteString)
+        self.tokens = HATokenManager(serverURL: serverURL, client: Self.client, store: store)
+        self.needsLogin = store.read() == nil
+        tokens.onReauthenticationRequired = { [weak self] _ in
+            self?.needsLogin = true
+        }
+    }
+
+    /// A login page to present. Make a new one for each login.
+    func makeLogin() throws -> HALoginViewModel {
+        try HALoginViewModel(request: HAAuthorizationRequest(serverURL: serverURL, client: Self.client))
+    }
+
+    /// Waits for the login page to hand back its code, and trades it for the session's tokens.
+    func finish(_ login: HALoginViewModel) async throws {
+        let result = try await login.result()
+        let tokenInfo = try await HAAuthAPI(client: Self.client).token(
+            authorizationCode: result.authorizationCode(),
+            serverURL: login.request.serverURL
+        )
+        tokens.store(tokenInfo)
+        needsLogin = false
+    }
+
+    /// A request to the server's API, signed with a token that is valid right now.
+    func get(_ path: String) async throws -> Data {
+        var request = URLRequest(url: serverURL.appendingPathComponent(path))
+        let token = try await tokens.validToken().accessToken
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+
+        let (data, response) = try await URLSession.shared.data(for: request)
+        if (response as? HTTPURLResponse)?.statusCode == 401 {
+            tokens.handleAccessTokenRejected(token)
+        }
+        return data
+    }
+
+    func signOut() async {
+        await tokens.revoke()
+        needsLogin = true
+    }
+}
+
+struct LoginScreen: View {
+    let session: HomeAssistantSession
+    /// From `session.makeLogin()`, kept by whoever presents this screen.
+    let login: HALoginViewModel
+
+    var body: some View {
+        HALoginView(viewModel: login)
+            .task {
+                // A cancelled login throws `CancellationError`; there is nothing to do about it here.
+                try? await session.finish(login)
+            }
+    }
+}
+```
+
+The rest of this file explains each piece and what can be swapped.
+
+## Step by step
+
+### 1. Describe your app
+
+Home Assistant follows [IndieAuth](https://developers.home-assistant.io/docs/auth_api/), so there is
+nothing to register on the server. The client ID is the address of a web page you control, and the
+redirect URI is where the login page sends the authorization code.
+
+```swift
+import HAAuthKit
+
+let client = HAAuthClient(
+    clientID: "https://example.com/myapp",
+    redirectURI: "myapp://auth-callback"
+)
+```
+
+The server accepts a redirect URI that is on the client ID's own host. For the code to come back on
+a custom URL scheme instead, the page at the client ID has to advertise it, near the top of the
+page, since Home Assistant reads only its first 10 KB:
+
+```html
+<link rel="redirect_uri" href="myapp://auth-callback">
+```
+
+The same client has to be used for the login page and for every token request that follows.
+
+### 2. Show the login page
+
+Home Assistant's login is a web page on purpose: it carries whatever the server is set up with
+(several users, two-factor codes, trusted networks), which a native form could not follow.
+
+```swift
+import HAAuthKitUI
+
+let request = try HAAuthorizationRequest(serverURL: serverURL, client: client)
+let login = HALoginViewModel(request: request)
+```
+
+```swift
+.sheet(isPresented: $isLoggingIn) {
+    HALoginView(viewModel: login)
+}
+```
+
+`HALoginView` loads the page when it appears, covers it with a progress indicator while a page loads
+and once the login finished, and counts being dismissed without an outcome as a cancellation.
+
+- **Your own chrome around the page:** show `HALoginWebView(viewModel:)` instead and drive the view
+  model yourself with `startIfNeeded()`, `refresh()` and `cancel()`. `isLoading` and
+  `didCompleteLogin` are published for your progress indicator.
+- **A callback instead of `await`:** set `login.onCompletion`.
+- **A custom user agent or content mode:** pass a `WKWebViewConfiguration` to the view model.
+- **A self-signed certificate or a client certificate:** set `login.challengeHandler` (see
+  [How requests are sent](#how-requests-are-sent)).
+- **No web view at all** (the system browser, or a platform without WebKit): load `request.url`, wait
+  for an address `client.isCallback(_:)` recognizes, and read it with `HAAuthorizationCallback(url:)`.
+
+### 3. Exchange the code and keep the tokens
+
+```swift
+let result = try await login.result()          // throws CancellationError when cancelled
+let tokenInfo = try await HAAuthAPI(client: client).token(
+    authorizationCode: result.authorizationCode(),
+    serverURL: request.serverURL
+)
+
+let store = HAKeychainTokenStore(service: "com.example.myapp", account: request.serverURL.absoluteString)
+let tokens = HATokenManager(serverURL: request.serverURL, client: client, store: store)
+tokens.store(tokenInfo)
+```
+
+The authorization code is single use and short lived, so exchange it right away.
+
+`result.resolvedServerURL` is the page the web view ended on. A server may redirect its login page to
+another port or scheme, and that is then the address that actually reaches it.
+
+Keep one `HATokenManager` per server for as long as the app runs, and build it the same way at
+launch: with the same store it picks the session up where it was left.
+
+### 4. Sign requests
+
+Ask the manager for a token before every request instead of keeping one around:
+
+```swift
+var request = URLRequest(url: serverURL.appendingPathComponent("api/states"))
+let token = try await tokens.validToken().accessToken
+request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+```
+
+`validToken()` returns the stored token while it has more than a minute left and refreshes it
+otherwise. On top of that the manager takes care of what goes wrong in practice:
+
+- **One refresh at a time.** Every caller that needs a refresh at the same moment shares one request.
+- **A refused refresh token is never sent again.** Home Assistant logs every refused attempt as a
+  failed login, notifies the user, and eventually bans the address. After a refusal (`400...403`)
+  the manager fails with `HATokenError.reauthenticationRequired` without asking the server, until a
+  login stores new tokens.
+- **A rejected access token is not reused.** When a request comes back `401`, tell the manager, and
+  the next `validToken()` refreshes:
+
+  ```swift
+  tokens.handleAccessTokenRejected(token)
+  ```
+
+- **Late answers are dropped.** A refresh that finishes after a new login replaced the session is not
+  written over it, and does not ask for another login.
+
+### 5. When the user has to log in again
+
+```swift
+tokens.onReauthenticationRequired = { reason in
+    // On the main actor. Called once per dead session, however many requests ran into it.
+    showLogin()
+}
+```
+
+`reason` is `.refreshTokenRejected(HAAuthError)` when the server ended the session, or
+`.missingRefreshToken` when there are no credentials to begin with. Every caller that was waiting for
+a token gets `HATokenError.reauthenticationRequired`. After the new login, hand its tokens to the same
+manager with `store(_:)`.
+
+### 6. Signing out
+
+```swift
+await tokens.revoke()   // asks the server to end the session, then forgets the refresh token
+```
+
+If something else ended the session (the frontend's own log out, for instance), call
+`handleTokenRevoked()` so the manager stops sending the tokens. Neither is followed by
+`onReauthenticationRequired`: a deliberate log out needs no prompt.
+
+## Using it with HAKit
+
+[HAKit](https://github.com/home-assistant/HAKit) asks for a token through a closure, which is where
+the manager goes:
+
+```swift
+let connection = HAKit.connection(configuration: .init(
+    connectionInfo: { try? .init(url: serverURL) },
+    fetchAuthToken: { completion in
+        Task {
+            do {
+                completion(.success(try await tokens.validToken().accessToken))
+            } catch {
+                completion(.failure(error))
+            }
+        }
+    }
+))
+```
+
+## Showing the frontend in a web view
+
+A web view that loads the frontend with `?external_auth=1` is asked for a token through the
+`getExternalAuth` message, whose `force` field is set when the frontend's token was rejected. Answer
+it with:
+
+```swift
+let payload = try await tokens.externalAuthPayload(forceRefresh: force)
+// payload.dictionary is ["access_token": …, "expires_in": …]
+```
+
+When the frontend logs the user out itself (`revokeExternalAuth`), call `tokens.handleTokenRevoked()`.
+
+## Fitting it into an existing app
+
+Every piece that touches the outside world can be replaced.
+
+### Where tokens are stored
+
+`HAKeychainTokenStore` and `HAInMemoryTokenStore` are included. To keep the tokens wherever the app
+already does, conform to `HATokenStore`:
+
+```swift
+final class MyTokenStore: HATokenStore, @unchecked Sendable {
+    private let lock = NSLock()
+
+    func read() -> HATokenInfo? {
+        lock.withLock { loadFromMyStorage() }
+    }
+
+    func update(_ body: (inout HATokenInfo?) -> Void) {
+        lock.withLock {
+            var token = loadFromMyStorage()
+            body(&token)
+            saveToMyStorage(token)
+        }
+    }
+}
+```
+
+`update(_:)` has to be one atomic step, so that a refresh and a login finishing together cannot
+overwrite each other. `HATokenInfo` is `Codable`. A Keychain store shared with an extension takes an
+access group: `HAKeychainTokenStore(service:account:accessGroup:)`.
+
+### How requests are sent
+
+`HAURLSessionAuthTransport` is the default. It takes a challenge handler, which is where a server
+with a self-signed certificate is trusted or a client certificate (mTLS) is presented:
+
+```swift
+let transport = HAURLSessionAuthTransport { challenge in
+    guard challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust,
+          let trust = challenge.protectionSpace.serverTrust, isTrustedByTheUser(trust) else {
+        return (.performDefaultHandling, nil)
+    }
+    return (.useCredential, URLCredential(trust: trust))
+}
+
+let api = HAAuthAPI(client: client, transport: transport)
+let tokens = HATokenManager(serverURL: serverURL, client: client, store: store, transport: transport)
+```
+
+The login page meets the same server, so give it the same answer:
+
+```swift
+login.challengeHandler = { challenge in
+    // the same decision as above
+    (.performDefaultHandling, nil)
+}
+```
+
+To route token requests through a networking stack the app already has, conform to `HAAuthTransport`.
+Return whatever status the server answered, and throw only when no answer arrived:
+
+```swift
+struct MyTransport: HAAuthTransport {
+    func data(for request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        let (data, response) = try await URLSession.shared.data(for: request)
+        guard let response = response as? HTTPURLResponse else {
+            throw URLError(.badServerResponse)
+        }
+        return (data, response)
+    }
+}
+```
+
+### Where the server is
+
+An app that reaches its server at one address at home and another one away passes a closure, which
+is asked before each request:
+
+```swift
+let tokens = HATokenManager(
+    serverURL: { isAtHome() ? internalURL : externalURL },
+    client: client,
+    store: store
+)
+```
+
+For full control, the manager takes the refresh itself:
+
+```swift
+let tokens = HATokenManager(
+    store: store,
+    refresh: { tokenInfo in try await api.refresh(tokenInfo, serverURL: currentServerURL()) },
+    revoke: { tokenInfo in await api.revoke(refreshToken: tokenInfo.refreshToken, serverURL: currentServerURL()) }
+)
+```
+
+Throw `HAAuthError` for the server's refusals from `refresh`, as `HAAuthAPI` does: that is how the
+manager recognizes a dead session.
+
+### What gets logged
+
+Nothing, unless a logger is passed. Messages never contain a token.
+
+```swift
+let tokens = HATokenManager(
+    serverURL: serverURL,
+    client: client,
+    store: store,
+    logger: .unified(subsystem: "com.example.myapp")   // or HAAuthLogger { level, message in … }
+)
+```
+
+### Two servers behind one address
+
+A restored backup running next to the original, or a DNS name two homes share, makes two different
+Home Assistant systems answer one address: one accepts the session and the other refuses it. Pass a
+history for the manager to tell that apart from a session that simply ended:
+
+```swift
+let tokens = HATokenManager(
+    serverURL: serverURL,
+    client: client,
+    store: store,
+    history: HARefreshTokenHistory(defaults: .standard)
+)
+
+if tokens.isAnsweredByAnotherServer {
+    // Explain it, rather than asking for a login that the other system would refuse again.
+}
+```
+
+## API at a glance
+
+| Type | Role |
+|------|------|
+| `HAAuthClient` | Your app's client ID and redirect URI; `isCallback(_:)` recognizes the login's answer |
+| `HAAuthorizationRequest` | The login page address (`url`) for a server, and the base address to exchange the code at (`serverURL`) |
+| `HAAuthorizationCallback` | Reads the authorization code (and `state`) out of the login's answer |
+| `HAAuthAPI` | The token endpoint: `token(authorizationCode:serverURL:)`, `refresh(_:serverURL:)`, `revoke(refreshToken:serverURL:)` |
+| `HATokenInfo` | Access token, refresh token and expiration; `Codable` |
+| `HATokenManager` | `validToken()`, `refresh()`, `store(_:)`, `revoke()`, `handleAccessTokenRejected(_:)`, `handleTokenRevoked()`, `externalAuthPayload(forceRefresh:)`, `onReauthenticationRequired` |
+| `HATokenStore` | Where tokens live; `HAKeychainTokenStore`, `HAInMemoryTokenStore` |
+| `HAAuthTransport` | How token requests are sent; `HAURLSessionAuthTransport` |
+| `HARefreshTokenHistory` | Detects two servers answering one address |
+| `HAAuthLogger` | Where the package reports what it does |
+| `HALoginViewModel` | Owns the login web view; `result()`, `onCompletion`, `challengeHandler` (`HAAuthKitUI`) |
+| `HALoginView`, `HALoginWebView` | The ready-made login screen, and the bare web view (`HAAuthKitUI`) |
+
+Every public type and method carries a documentation comment, so Xcode's Quick Help has the details.
+
+## Errors
+
+| Error | Meaning | What to do |
+|-------|---------|------------|
+| `HAAuthorizationError.invalidServerURL` | The server address cannot carry a login page | Ask for the address again |
+| `HAAuthorizationError.missingAuthorizationCode` | The login handed back control without a code | Start the login again |
+| `CancellationError` | The user dismissed the login | Nothing |
+| `HAAuthError.serverError` | The token endpoint refused the request; `shouldRequireReauthentication` is true for `400...403` | Log in again when it is true |
+| `HAAuthError.emptyResponse` | A failure status with nothing in it, which is not Home Assistant speaking and says nothing about the credentials | Retry later |
+| `HAAuthError.invalidTokenResponse` | A success status whose answer is not a token | Check that the address is a Home Assistant |
+| `HATokenError.reauthenticationRequired` | The session is over and nothing was sent | Show the login |
+| `HATokenError.serverURLUnavailable` | The manager's `serverURL` closure returned `nil` | Retry when the server is reachable |
+| Anything else | The transport's own failure (`URLError`, …) | Retry |
+
+## Tests
+
+```sh
+swift test
+```
+
+The suite runs on macOS without a simulator. To run it on another platform:
+
+```sh
+xcodebuild test -scheme HAAuthKit-Package -destination 'platform=iOS Simulator,name=iPhone 17'
+```
+
+## License
+
+[Apache 2.0](LICENSE.md), the same as the app it comes from.
