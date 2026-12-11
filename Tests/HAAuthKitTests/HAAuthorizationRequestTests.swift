@@ -54,4 +54,16 @@ final class HAAuthorizationRequestTests: XCTestCase {
             }
         }
     }
+
+    func testAddressBuiltByTheAppIsTakenAsItIs() throws {
+        let url = try XCTUnwrap(URL(string: "https://example.org/ha/auth/authorize?response_type=code"))
+        let serverURL = try XCTUnwrap(URL(string: "https://example.org/ha"))
+
+        let request = HAAuthorizationRequest(url: url, serverURL: serverURL, client: .test, state: "abc")
+
+        XCTAssertEqual(request.url, url)
+        XCTAssertEqual(request.serverURL, serverURL)
+        XCTAssertEqual(request.client, .test)
+        XCTAssertEqual(request.state, "abc")
+    }
 }

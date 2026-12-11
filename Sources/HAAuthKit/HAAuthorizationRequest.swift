@@ -45,4 +45,14 @@ public struct HAAuthorizationRequest: Equatable, Sendable {
         self.state = state
         self.url = url
     }
+
+    /// For an app that builds the login address itself, for instance to keep addresses it has always
+    /// produced. Nothing is checked: `url` is loaded as it is, and `serverURL` is where the code is
+    /// exchanged.
+    public init(url: URL, serverURL: URL, client: HAAuthClient, state: String? = nil) {
+        self.url = url
+        self.serverURL = serverURL
+        self.client = client
+        self.state = state
+    }
 }
