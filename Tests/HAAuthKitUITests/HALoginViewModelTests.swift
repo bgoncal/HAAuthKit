@@ -1,5 +1,6 @@
 #if canImport(WebKit)
 import HAAuthKit
+import HAAuthKitTestSupport
 import HAAuthKitUI
 import WebKit
 import XCTest
@@ -272,6 +273,101 @@ final class HALoginViewModelTests: XCTestCase {
 
         XCTAssertEqual(answer(to: NSURLAuthenticationMethodClientCertificate), .cancelAuthenticationChallenge)
         XCTAssertEqual(methods, [NSURLAuthenticationMethodClientCertificate])
+    }
+
+    // MARK: - Mutual TLS
+
+    /// Going on without a certificate would show whatever the server answers a client it does not
+    /// know; the page stops instead and says what is missing.
+    func testServerAskingForACertificateThereIsNoneOfIsReported() {
+        viewModel.webView(viewModel.webView, didStartProvisionalNavigation: nil)
+
+        XCTAssertEqual(answer(to: NSURLAuthenticationMethodClientCertificate), .cancelAuthenticationChallenge)
+        // Turning the challenge down fails the navigation, which must not replace the reason.
+        viewModel.webView(
+            viewModel.webView,
+            didFailProvisionalNavigation: nil,
+            withError: URLError(.secureConnectionFailed)
+        )
+
+        guard case .clientCertificateRequired = viewModel.loadFailure else {
+            return XCTFail("the page did not say that a certificate is needed")
+        }
+        XCTAssertFalse(viewModel.isResolved)
+    }
+
+    func testCertificateGivenAfterwardsIsPresentedOnTheNextTry() throws {
+        _ = answer(to: NSURLAuthenticationMethodClientCertificate)
+
+        viewModel.security.clientCertificate = try HAClientCertificate(
+            pkcs12: ClientCertificateFixture.pkcs12,
+            password: ClientCertificateFixture.password
+        )
+        viewModel.refresh()
+        viewModel.webView.stopLoading()
+
+        XCTAssertNil(viewModel.loadFailure)
+        XCTAssertEqual(answer(to: NSURLAuthenticationMethodClientCertificate), .useCredential)
+    }
+
+    func testOtherChallengesAreAnsweredFromTheSecuritySettings() {
+        XCTAssertEqual(answer(to: NSURLAuthenticationMethodServerTrust), .performDefaultHandling)
+        XCTAssertNil(viewModel.loadFailure)
+    }
+
+    /// The user can only be asked whether to trust a certificate that is at hand.
+    func testUntrustedServerIsReportedWithItsCertificate() throws {
+        let server = try HAClientCertificate(
+            pkcs12: ClientCertificateFixture.pkcs12,
+            password: ClientCertificateFixture.password
+        ).certificate
+        let trust = try TestChallenge.serverTrust(presenting: server)
+        viewModel.webView(viewModel.webView, didStartProvisionalNavigation: nil)
+
+        var disposition: URLSession.AuthChallengeDisposition?
+        viewModel.webView(
+            viewModel.webView,
+            didReceive: TestChallenge.make(method: NSURLAuthenticationMethodServerTrust, trust: trust)
+        ) { result, _ in disposition = result }
+        viewModel.webView(
+            viewModel.webView,
+            didFailProvisionalNavigation: nil,
+            withError: URLError(.serverCertificateUntrusted)
+        )
+
+        XCTAssertEqual(disposition, .performDefaultHandling)
+        guard case let .serverCertificateUntrusted(carried) = viewModel.loadFailure else {
+            return XCTFail("the page did not say that the server is not trusted")
+        }
+        XCTAssertTrue(carried === trust)
+    }
+
+    func testServerTheUserChoseToTrustLoads() throws {
+        let server = try HAClientCertificate(
+            pkcs12: ClientCertificateFixture.pkcs12,
+            password: ClientCertificateFixture.password
+        ).certificate
+        let exception = try XCTUnwrap(HAServerTrustException(trust: TestChallenge.serverTrust(presenting: server)))
+        viewModel.security.serverTrustExceptions = [exception]
+
+        var disposition: URLSession.AuthChallengeDisposition?
+        try viewModel.webView(
+            viewModel.webView,
+            didReceive: TestChallenge.make(
+                method: NSURLAuthenticationMethodServerTrust,
+                trust: TestChallenge.serverTrust(presenting: server)
+            )
+        ) { result, _ in disposition = result }
+
+        XCTAssertEqual(disposition, .useCredential)
+    }
+
+    /// An app with its own handling keeps the last word, on every challenge.
+    func testChallengeHandlerTakesPrecedenceOverTheSecuritySettings() {
+        viewModel.challengeHandler = { _ in (.rejectProtectionSpace, nil) }
+
+        XCTAssertEqual(answer(to: NSURLAuthenticationMethodClientCertificate), .rejectProtectionSpace)
+        XCTAssertNil(viewModel.loadFailure)
     }
 
     // MARK: - New windows

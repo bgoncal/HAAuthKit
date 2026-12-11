@@ -7,6 +7,7 @@ final class StubProtocol: URLProtocol, URLAuthenticationChallengeSender {
         case http(statusCode: Int, body: Data)
         case notHTTP
         case challengeThenHTTP(statusCode: Int, body: Data)
+        case clientCertificateChallengeThenHTTP(statusCode: Int, body: Data)
     }
 
     private static let lock = NSLock()
@@ -46,13 +47,19 @@ final class StubProtocol: URLProtocol, URLAuthenticationChallengeSender {
             let response = URLResponse(url: url, mimeType: nil, expectedContentLength: 0, textEncodingName: nil)
             client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
             client?.urlProtocolDidFinishLoading(self)
-        case .challengeThenHTTP:
+        case .challengeThenHTTP, .clientCertificateChallengeThenHTTP:
+            let method: String
+            if case .challengeThenHTTP = Self.answer {
+                method = NSURLAuthenticationMethodHTTPBasic
+            } else {
+                method = NSURLAuthenticationMethodClientCertificate
+            }
             let space = URLProtectionSpace(
                 host: request.url?.host ?? "",
                 port: 443,
                 protocol: NSURLProtectionSpaceHTTPS,
                 realm: nil,
-                authenticationMethod: NSURLAuthenticationMethodHTTPBasic
+                authenticationMethod: method
             )
             client?.urlProtocol(self, didReceive: URLAuthenticationChallenge(
                 protectionSpace: space,
@@ -80,8 +87,11 @@ final class StubProtocol: URLProtocol, URLAuthenticationChallengeSender {
     }
 
     private func respondAfterChallenge() {
-        if case let .challengeThenHTTP(statusCode, body) = Self.answer {
+        switch Self.answer {
+        case let .challengeThenHTTP(statusCode, body), let .clientCertificateChallengeThenHTTP(statusCode, body):
             respond(statusCode: statusCode, body: body)
+        case .http, .notHTTP:
+            break
         }
     }
 

@@ -1,6 +1,7 @@
 #if canImport(WebKit)
 import Foundation
 import HAAuthKit
+import Security
 import WebKit
 
 /// Owns the web view a user logs in to Home Assistant with, and catches the authorization code the
@@ -32,6 +33,11 @@ open class HALoginViewModel: NSObject, ObservableObject, Identifiable, WKNavigat
     /// `refresh()` tries again, and loading a page clears this.
     @Published public private(set) var loadError: Error?
 
+    /// `loadError` as a value to switch over.
+    public var loadFailure: HAAuthFailure? {
+        loadError.map(HAAuthFailure.init)
+    }
+
     /// The page the web view was on when the login finished. See `HALoginResult.resolvedServerURL`.
     public private(set) var resolvedServerURL: URL?
 
@@ -44,8 +50,14 @@ open class HALoginViewModel: NSObject, ObservableObject, Identifiable, WKNavigat
         }
     }
 
-    /// Where a server with a self-signed certificate is trusted, or a client certificate (mTLS) is
-    /// presented. Without one, the system's default handling applies.
+    /// The client certificate to present (mTLS) and the servers to trust although the system does
+    /// not. When the server asks for a client certificate and there is none here, the page does not
+    /// load and `loadFailure` is `.clientCertificateRequired`: ask the user for theirs, set it here,
+    /// and call `refresh()`.
+    public var security = HAConnectionSecurity()
+
+    /// For an app that already has its own way of deciding what to trust and which certificate to
+    /// present: answers every challenge of the login page instead of `security`.
     public var challengeHandler: ChallengeHandler?
 
     /// Called for a link of the login page that asks for a new window, such as its help links.
@@ -55,6 +67,9 @@ open class HALoginViewModel: NSObject, ObservableObject, Identifiable, WKNavigat
     private var outcome: Result<HALoginResult, Error>?
     private var continuations: [CheckedContinuation<HALoginResult, Error>] = []
     private var lastNavigatedURL: URL?
+    /// The certificate of the server the page is being loaded from, kept in case the system turns
+    /// it down: WebKit's error for that does not always carry it.
+    private var serverTrustLeftToTheSystem: SecTrust?
     private var hasStartedLoading = false
 
     /// - Parameter configuration: the web view's configuration, to set a user agent or a content
@@ -120,6 +135,7 @@ open class HALoginViewModel: NSObject, ObservableObject, Identifiable, WKNavigat
         let error = error as NSError
         let frameLoadInterruptedByPolicyChange = 102
         return (error.domain == NSURLErrorDomain && error.code == NSURLErrorCancelled)
+            || (error.domain == NSURLErrorDomain && error.code == NSURLErrorUserCancelledAuthentication)
             || (error.domain == "WebKitErrorDomain" && error.code == frameLoadInterruptedByPolicyChange)
     }
 
@@ -139,13 +155,27 @@ open class HALoginViewModel: NSObject, ObservableObject, Identifiable, WKNavigat
         didReceive challenge: URLAuthenticationChallenge,
         completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
     ) {
-        let answer = challengeHandler?(challenge) ?? (.performDefaultHandling, nil)
-        completionHandler(answer.0, answer.1)
+        if let challengeHandler {
+            let answer = challengeHandler(challenge)
+            completionHandler(answer.0, answer.1)
+        } else if security.isMissingClientCertificate(for: challenge) {
+            // Going on without one would show whatever the server answers a client it does not
+            // know, typically an error page of the proxy in front of Home Assistant.
+            loadError = URLError(.clientCertificateRequired)
+            completionHandler(.cancelAuthenticationChallenge, nil)
+        } else {
+            let answer = security.answer(to: challenge)
+            if answer.0 == .performDefaultHandling {
+                serverTrustLeftToTheSystem = challenge.protectionSpace.serverTrust
+            }
+            completionHandler(answer.0, answer.1)
+        }
     }
 
     open func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
         isLoading = true
         loadError = nil
+        serverTrustLeftToTheSystem = nil
     }
 
     open func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
@@ -160,9 +190,15 @@ open class HALoginViewModel: NSObject, ObservableObject, Identifiable, WKNavigat
         // The page did not load, which `refresh()` may fix; the login is still on.
         isLoading = false
 
-        // Catching the callback cancels its navigation, which WebKit reports here as a failure too.
-        guard !isResolved, !Self.isCancellation(error) else { return }
-        loadError = error
+        // Catching the callback cancels its navigation, which WebKit reports here as a failure too,
+        // and so does turning down a challenge, whose reason is already on record.
+        guard !isResolved, !Self.isCancellation(error), loadError == nil else { return }
+
+        if case .serverCertificateUntrusted(nil) = HAAuthFailure(error), let serverTrustLeftToTheSystem {
+            loadError = HAAuthFailure.serverCertificateUntrusted(serverTrustLeftToTheSystem)
+        } else {
+            loadError = error
+        }
     }
 
     open func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {

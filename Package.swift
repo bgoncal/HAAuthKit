@@ -25,7 +25,9 @@ let package = Package(
     targets: [
         .target(name: "HAAuthKit"),
         .target(name: "HAAuthKitUI", dependencies: ["HAAuthKit"]),
-        .testTarget(name: "HAAuthKitTests", dependencies: ["HAAuthKit"]),
-        .testTarget(name: "HAAuthKitUITests", dependencies: ["HAAuthKitUI"]),
+        // Fixtures both test targets use; not a product.
+        .target(name: "HAAuthKitTestSupport", path: "Tests/HAAuthKitTestSupport"),
+        .testTarget(name: "HAAuthKitTests", dependencies: ["HAAuthKit", "HAAuthKitTestSupport"]),
+        .testTarget(name: "HAAuthKitUITests", dependencies: ["HAAuthKitUI", "HAAuthKitTestSupport"]),
     ]
 )

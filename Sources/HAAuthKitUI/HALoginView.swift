@@ -28,14 +28,14 @@ public struct HALoginView: View {
     public var body: some View {
         HALoginWebView(viewModel: viewModel)
             .overlay {
-                if let loadError = viewModel.loadError {
+                if let loadFailure = viewModel.loadFailure {
                     VStack(spacing: 12) {
                         Image(systemName: "wifi.exclamationmark")
                             .font(.largeTitle)
                             .foregroundStyle(.secondary)
                         Text("Can’t Load the Login Page")
                             .font(.headline)
-                        Text(verbatim: loadError.localizedDescription)
+                        Text(verbatim: loadFailure.localizedDescription)
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
                             .multilineTextAlignment(.center)

@@ -15,9 +15,10 @@ with no dependencies. It knows nothing about that app, so any project can add it
   [logging in again](#5-when-the-user-has-to-log-in-again), [signing out](#6-signing-out)
 - [Using it with HAKit](#using-it-with-hakit)
 - [Showing the frontend in a web view](#showing-the-frontend-in-a-web-view)
+- [Errors](#errors)
+- [Client certificates (mTLS) and self-signed servers](#client-certificates-mtls-and-self-signed-servers)
 - [Fitting it into an existing app](#fitting-it-into-an-existing-app)
 - [API at a glance](#api-at-a-glance)
-- [Errors](#errors)
 - [Tests](#tests)
 
 ## Requirements
@@ -39,7 +40,7 @@ the products your target needs.
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/bgoncal/HAAuthKit.git", from: "0.2.0"),
+    .package(url: "https://github.com/bgoncal/HAAuthKit.git", from: "0.3.0"),
 ],
 targets: [
     .target(name: "MyApp", dependencies: [
@@ -65,7 +66,7 @@ and Swift 6 language modes) against a real Home Assistant:
 - **Plain `http` works for `localhost`, IP addresses and `.local` names** as it is, which is how most
   servers are reached at home. A plain `http` address of any other host name is refused by App
   Transport Security until the app's Info.plist allows it (`NSAppTransportSecurity`). The login
-  page says so instead of staying blank, see `HALoginViewModel.loadError`.
+  page says so instead of staying blank, see `HALoginViewModel.loadFailure`.
 - **On a device, the first request to a server on the local network makes iOS ask for Local Network
   access.** Give the prompt its explanation with `NSLocalNetworkUsageDescription`.
 - **A sandboxed Mac app needs Outgoing Connections (Client)**, for the web view and the token
@@ -215,11 +216,12 @@ for the next.
 
 - **Your own chrome around the page:** show `HALoginWebView(viewModel:)` instead and drive the view
   model yourself with `startIfNeeded()`, `refresh()` and `cancel()`. `isLoading`,
-  `didCompleteLogin` and `loadError` are published for your own progress and error states.
+  `didCompleteLogin` and `loadError` (`loadFailure` as a value to switch over) are published for
+  your own progress and error states.
 - **A callback instead of `await`:** set `login.onCompletion`.
 - **A custom user agent or content mode:** pass a `WKWebViewConfiguration` to the view model.
-- **A self-signed certificate or a client certificate:** set `login.challengeHandler` (see
-  [How requests are sent](#how-requests-are-sent)).
+- **A self-signed certificate or a client certificate:** set `login.security` (see
+  [Client certificates (mTLS) and self-signed servers](#client-certificates-mtls-and-self-signed-servers)).
 - **No web view at all** (the system browser, or a platform without WebKit): load `request.url`, wait
   for an address `client.isCallback(_:)` recognizes, and read it with `HAAuthorizationCallback(url:)`.
 
@@ -330,6 +332,153 @@ let payload = try await tokens.externalAuthPayload(forceRefresh: force)
 
 When the frontend logs the user out itself (`revokeExternalAuth`), call `tokens.handleTokenRevoked()`.
 
+## Errors
+
+Functions throw what went wrong where it went wrong: `HAAuthError` from the token endpoint,
+`HATokenError` from the token manager, `URLError` from the network, an error from WebKit for the
+login page. To act on any of them, wrap what was caught in `HAAuthFailure`, which is one value to
+switch over:
+
+```swift
+do {
+    let token = try await tokens.validToken()
+} catch {
+    switch HAAuthFailure(error) {
+    case .cancelled:
+        break
+    case .reauthenticationRequired:
+        showLogin()
+    case let .serverRefused(_, code, _) where code == .invalidGrant:
+        showLogin()                         // the session was deleted on the server
+    case .clientCertificateRequired:
+        askForCertificate()                 // see the next section
+    case let .serverCertificateUntrusted(trust):
+        askWhetherToTrust(trust)            // see the next section
+    case .serverUnreachable:
+        retryLater()
+    case let failure:
+        show(failure.localizedDescription)
+    }
+}
+```
+
+| Failure | Meaning | What to do |
+|---------|---------|------------|
+| `.cancelled` | The user closed the login, or the task was cancelled | Nothing |
+| `.invalidServerURL` | The address cannot be a Home Assistant server | Ask for the address again |
+| `.invalidLoginResponse` | The login handed back control without a usable code | Start the login again |
+| `.reauthenticationRequired` | The session is over and nothing was sent | Show the login |
+| `.serverRefused(statusCode:code:description:)` | The token endpoint refused the request. `code` is an `HAOAuthErrorCode` (`.invalidGrant`, `.invalidRequest`, `.accessDenied`, `.unsupportedGrantType`, `.unknown`), or `nil` when what answered was not Home Assistant | Log in again when `requiresLogin` is true |
+| `.unexpectedResponse(statusCode:)` | The answer is neither a token nor a refusal | Check that the address is a Home Assistant |
+| `.serverUnreachable` | No network, unknown host, nothing listening, timeout | Retry |
+| `.serverCertificateUntrusted(SecTrust?)` | The system does not trust the server's certificate | Ask the user, then add an `HAServerTrustException` |
+| `.clientCertificateRequired` | The server asks for a client certificate and none was given | Ask the user for theirs |
+| `.clientCertificateRejected` | The server did not accept the certificate presented | Ask for another certificate |
+| `.clientCertificateUnreadable` | The PKCS#12 file could not be read: `.wrongPassword`, `.invalidData`, `.noIdentity` | Ask for the password or the file again |
+| `.secureConnectionFailed` | The TLS connection could not be set up | Show it |
+| `.insecureConnectionBlocked` | App Transport Security refused a plain `http` address | Use `https`, or add the exception to Info.plist |
+| `.serverURLUnavailable` | The manager's `serverURL` closure returned `nil` | Retry when the server is reachable |
+| `.unknown(Error)` | Anything else, kept as it came | Show it |
+
+`failure.requiresLogin` says whether only a new login gets past it. `HATokenManager` already
+decides that for its own refreshes and calls `onReauthenticationRequired`; the switch above is for
+showing the right thing where the app caught the error. The login page reports the same way:
+`HALoginViewModel.loadFailure` is an `HAAuthFailure`.
+
+## Client certificates (mTLS) and self-signed servers
+
+Some servers sit behind a proxy that only lets in clients presenting a certificate (mutual TLS), and
+many use a certificate the system does not trust on its own. Both are settled in one value,
+`HAConnectionSecurity`, handed to everything that connects.
+
+```swift
+var security = HAConnectionSecurity()
+
+let login = HALoginViewModel(request: request)
+login.security = security
+
+let transport = HAURLSessionAuthTransport(security: security)
+let api = HAAuthAPI(client: client, transport: transport)
+let tokens = HATokenManager(serverURL: serverURL, client: client, store: store, transport: transport)
+```
+
+### The server asks for a client certificate
+
+Neither the login page nor a token request goes on without one: the page stops with
+`loadFailure == .clientCertificateRequired`, and a request throws an error that `HAAuthFailure` reads
+the same way. That is the moment to ask the user for the PKCS#12 file (`.p12`, `.pfx`) they were
+given, and its password:
+
+```swift
+do {
+    let certificate = try HAClientCertificate(pkcs12: fileData, password: password)
+    security.clientCertificate = certificate
+    certificateStore.save(certificate)      // HAKeychainClientCertificateStore, so it is asked once
+
+    login.security = security
+    login.refresh()
+} catch HAClientCertificateError.wrongPassword {
+    askForThePasswordAgain()
+} catch {
+    show(HAAuthFailure(error).localizedDescription)
+}
+```
+
+On the next launch, read it back before connecting:
+
+```swift
+let certificateStore = HAKeychainClientCertificateStore(
+    service: "com.example.myapp.certificates",
+    account: serverURL.absoluteString
+)
+security.clientCertificate = certificateStore.read()
+```
+
+A file written by OpenSSL 3 has to be exported with its `-legacy` option to be readable on Apple
+platforms; anything else that cannot be read is `HAClientCertificateError.invalidData`.
+
+### The server's certificate is not trusted
+
+The page stops with `.serverCertificateUntrusted(trust)`, and so does a token request. Show the user
+whose certificate it is, and if they choose to trust it, remember that:
+
+```swift
+if case let .serverCertificateUntrusted(trust?) = login.loadFailure,
+   let exception = HAServerTrustException(trust: trust) {
+    security.serverTrustExceptions.append(exception)    // Codable, keep it with the server's settings
+    login.security = security
+    login.refresh()
+}
+```
+
+The exception stands for that one certificate, so a different certificate at the same address is not
+trusted by it.
+
+### The app's own requests, and HAKit
+
+Requests the app makes itself have to get through the same proxy. Answer its `URLSession`'s
+challenges from the same value:
+
+```swift
+final class APISessionDelegate: NSObject, URLSessionDelegate {
+    let security: HAConnectionSecurity
+
+    init(security: HAConnectionSecurity) {
+        self.security = security
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        didReceive challenge: URLAuthenticationChallenge
+    ) async -> (URLSession.AuthChallengeDisposition, URLCredential?) {
+        security.answer(to: challenge)
+    }
+}
+```
+
+For [HAKit](https://github.com/home-assistant/HAKit), the identity goes into its connection info:
+`HAConnectionInfo(url: serverURL, clientIdentity: { security.clientCertificate?.identity })`.
+
 ## Fitting it into an existing app
 
 Every piece that touches the outside world can be replaced.
@@ -363,8 +512,10 @@ access group: `HAKeychainTokenStore(service:account:accessGroup:)`.
 
 ### How requests are sent
 
-`HAURLSessionAuthTransport` is the default. It takes a challenge handler, which is where a server
-with a self-signed certificate is trusted or a client certificate (mTLS) is presented:
+`HAURLSessionAuthTransport` is the default, and `HAURLSessionAuthTransport(security:)` is all an
+app needs for client certificates and servers the user chose to trust (see
+[above](#client-certificates-mtls-and-self-signed-servers)). An app that already has its own way of
+deciding those can answer the challenges itself instead:
 
 ```swift
 let transport = HAURLSessionAuthTransport { challenge in
@@ -374,9 +525,6 @@ let transport = HAURLSessionAuthTransport { challenge in
     }
     return (.useCredential, URLCredential(trust: trust))
 }
-
-let api = HAAuthAPI(client: client, transport: transport)
-let tokens = HATokenManager(serverURL: serverURL, client: client, store: store, transport: transport)
 ```
 
 The login page meets the same server, so give it the same answer:
@@ -473,26 +621,17 @@ if tokens.isAnsweredByAnotherServer {
 | `HATokenManager` | `validToken()`, `refresh()`, `store(_:)`, `revoke()`, `handleAccessTokenRejected(_:)`, `handleTokenRevoked()`, `externalAuthPayload(forceRefresh:)`, `onReauthenticationRequired` |
 | `HATokenStore` | Where tokens live; `HAKeychainTokenStore`, `HAInMemoryTokenStore` |
 | `HAAuthTransport` | How token requests are sent; `HAURLSessionAuthTransport` |
+| `HAAuthFailure` | Any error of a login or a session as one value to switch over; `requiresLogin` |
+| `HAOAuthErrorCode` | The token endpoint's reason for a refusal |
+| `HAConnectionSecurity` | The client certificate to present and the servers to trust; `answer(to:)` |
+| `HAClientCertificate` | A client certificate read from a PKCS#12 file; `HAKeychainClientCertificateStore` keeps it |
+| `HAServerTrustException` | The user's decision to trust one server's certificate |
 | `HARefreshTokenHistory` | Detects two servers answering one address |
 | `HAAuthLogger` | Where the package reports what it does |
-| `HALoginViewModel` | Owns the login web view; `result()`, `onCompletion`, `loadError`, `challengeHandler` (`HAAuthKitUI`) |
+| `HALoginViewModel` | Owns the login web view; `result()`, `onCompletion`, `loadFailure`, `security` (`HAAuthKitUI`) |
 | `HALoginView`, `HALoginWebView` | The ready-made login screen, and the bare web view (`HAAuthKitUI`) |
 
 Every public type and method carries a documentation comment, so Xcode's Quick Help has the details.
-
-## Errors
-
-| Error | Meaning | What to do |
-|-------|---------|------------|
-| `HAAuthorizationError.invalidServerURL` | The server address cannot carry a login page | Ask for the address again |
-| `HAAuthorizationError.missingAuthorizationCode` | The login handed back control without a code | Start the login again |
-| `CancellationError` | The user dismissed the login | Nothing |
-| `HAAuthError.serverError` | The token endpoint refused the request; `shouldRequireReauthentication` is true for `400...403` | Log in again when it is true |
-| `HAAuthError.emptyResponse` | A failure status with nothing in it, which is not Home Assistant speaking and says nothing about the credentials | Retry later |
-| `HAAuthError.invalidTokenResponse` | A success status whose answer is not a token | Check that the address is a Home Assistant |
-| `HATokenError.reauthenticationRequired` | The session is over and nothing was sent | Show the login |
-| `HATokenError.serverURLUnavailable` | The manager's `serverURL` closure returned `nil` | Retry when the server is reachable |
-| Anything else | The transport's own failure (`URLError`, …) | Retry |
 
 ## Tests
 

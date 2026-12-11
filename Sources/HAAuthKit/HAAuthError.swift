@@ -33,6 +33,15 @@ public enum HAAuthError: LocalizedError, Equatable, Sendable {
         return false
     }
 
+    /// The server's reason as a value to switch over, when it gave one.
+    public var code: HAOAuthErrorCode? {
+        if case let .serverError(_, errorCode?, _) = self {
+            return HAOAuthErrorCode(rawValue: errorCode)
+        }
+
+        return nil
+    }
+
     /// The HTTP status of the answer.
     public var statusCode: Int {
         switch self {

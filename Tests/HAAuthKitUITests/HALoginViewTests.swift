@@ -88,6 +88,7 @@ final class HALoginViewTests: XCTestCase {
         let window = try await show(HALoginView(viewModel: viewModel))
         viewModel.webView.stopLoading()
         try await Task.sleep(nanoseconds: 100_000_000)
+        viewModel.webView(viewModel.webView, didStartProvisionalNavigation: nil)
         viewModel.webView(
             viewModel.webView,
             didFailProvisionalNavigation: nil,
@@ -97,6 +98,9 @@ final class HALoginViewTests: XCTestCase {
         try await Task.sleep(nanoseconds: 200_000_000)
 
         XCTAssertEqual((viewModel.loadError as? URLError)?.code, .cannotConnectToHost)
+        guard case .serverUnreachable = viewModel.loadFailure else {
+            return XCTFail("a server that was not reached")
+        }
         XCTAssertFalse(viewModel.isResolved)
         _ = window
     }
