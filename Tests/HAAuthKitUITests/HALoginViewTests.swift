@@ -79,21 +79,25 @@ final class HALoginViewTests: XCTestCase {
         _ = window
     }
 
-    /// The server does not answer, so the page says so and offers another try instead of staying blank.
-    func testAnUnreachableServerIsReportedOnThePage() async throws {
+    /// The page says why it is empty and offers another try, instead of staying blank. The failure is
+    /// handed to the view model as WebKit would, so the test does not depend on how the machine it
+    /// runs on treats a connection nobody answers.
+    func testAPageThatCannotBeLoadedIsReportedOnThePage() async throws {
         let viewModel = try makeViewModel()
 
         let window = try await show(HALoginView(viewModel: viewModel))
-        let deadline = Date(timeIntervalSinceNow: 30)
-        while viewModel.loadError == nil, Date() < deadline {
-            try await Task.sleep(nanoseconds: 10_000_000)
-        }
-
-        XCTAssertNotNil(viewModel.loadError)
-        XCTAssertFalse(viewModel.isResolved)
-        // Long enough for the page to draw its explanation.
-        try await Task.sleep(nanoseconds: 100_000_000)
         viewModel.webView.stopLoading()
+        try await Task.sleep(nanoseconds: 100_000_000)
+        viewModel.webView(
+            viewModel.webView,
+            didFailProvisionalNavigation: nil,
+            withError: URLError(.cannotConnectToHost)
+        )
+        // Long enough for the page to draw its explanation.
+        try await Task.sleep(nanoseconds: 200_000_000)
+
+        XCTAssertEqual((viewModel.loadError as? URLError)?.code, .cannotConnectToHost)
+        XCTAssertFalse(viewModel.isResolved)
         _ = window
     }
 
