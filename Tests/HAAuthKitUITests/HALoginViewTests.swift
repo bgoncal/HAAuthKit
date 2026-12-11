@@ -105,6 +105,29 @@ final class HALoginViewTests: XCTestCase {
         _ = window
     }
 
+    /// What to do about a failure can be the app's to offer, such as choosing a client certificate.
+    func testTheAppCanOfferAWayForwardForAFailure() async throws {
+        let viewModel = try makeViewModel()
+        var offeredFor: [String] = []
+
+        let window = try await show(HALoginView(viewModel: viewModel) { failure in
+            let _ = offeredFor.append(failure.localizedDescription)
+            Button("Choose Certificate…") {}
+        })
+        viewModel.webView.stopLoading()
+        try await Task.sleep(nanoseconds: 100_000_000)
+        viewModel.webView(viewModel.webView, didStartProvisionalNavigation: nil)
+        viewModel.webView(
+            viewModel.webView,
+            didFailProvisionalNavigation: nil,
+            withError: URLError(.clientCertificateRequired)
+        )
+        try await Task.sleep(nanoseconds: 200_000_000)
+
+        XCTAssertEqual(offeredFor.last, HAAuthFailure.clientCertificateRequired.localizedDescription)
+        _ = window
+    }
+
     func testTheWebViewAloneDoesNotStartTheLogin() async throws {
         let viewModel = try makeViewModel()
 

@@ -15,14 +15,32 @@ import SwiftUI
 /// }
 /// ```
 ///
+/// Some failures have a way forward that is the app's to offer, such as choosing a client certificate
+/// or trusting the server's. Add those under the explanation:
+///
+/// ```swift
+/// HALoginView(viewModel: login) { failure in
+///     if case .clientCertificateRequired = failure {
+///         Button("Choose Certificate…") { isChoosingCertificate = true }
+///     }
+/// }
+/// ```
+///
 /// Its two pieces of text, "Can’t Load the Login Page" and "Try Again", are looked up in the app's
 /// own strings, which is where to translate them.
-public struct HALoginView: View {
+public struct HALoginView<FailureActions: View>: View {
     @ObservedObject private var viewModel: HALoginViewModel
     @Environment(\.openURL) private var openURL
+    private let failureActions: (HAAuthFailure) -> FailureActions
 
-    public init(viewModel: HALoginViewModel) {
+    /// - Parameter failureActions: what the app offers to do about a page that cannot be loaded,
+    ///   shown above "Try Again".
+    public init(
+        viewModel: HALoginViewModel,
+        @ViewBuilder failureActions: @escaping (HAAuthFailure) -> FailureActions
+    ) {
         self.viewModel = viewModel
+        self.failureActions = failureActions
     }
 
     public var body: some View {
@@ -39,8 +57,11 @@ public struct HALoginView: View {
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
                             .multilineTextAlignment(.center)
-                        Button("Try Again") {
-                            viewModel.refresh()
+                        VStack(spacing: 8) {
+                            failureActions(loadFailure)
+                            Button("Try Again") {
+                                viewModel.refresh()
+                            }
                         }
                         .buttonStyle(.borderedProminent)
                         .padding(.top, 4)
@@ -67,6 +88,12 @@ public struct HALoginView: View {
             .onDisappear {
                 viewModel.cancelIfUnresolved()
             }
+    }
+}
+
+public extension HALoginView where FailureActions == EmptyView {
+    init(viewModel: HALoginViewModel) {
+        self.init(viewModel: viewModel) { _ in EmptyView() }
     }
 }
 

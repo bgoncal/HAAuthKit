@@ -406,8 +406,19 @@ let tokens = HATokenManager(serverURL: serverURL, client: client, store: store, 
 
 Neither the login page nor a token request goes on without one: the page stops with
 `loadFailure == .clientCertificateRequired`, and a request throws an error that `HAAuthFailure` reads
-the same way. That is the moment to ask the user for the PKCS#12 file (`.p12`, `.pfx`) they were
-given, and its password:
+the same way. `HALoginView` explains it, and takes the app's way forward as a button under the
+explanation:
+
+```swift
+HALoginView(viewModel: login) { failure in
+    if case .clientCertificateRequired = failure {
+        Button("Choose Certificate…") { isChoosingCertificate = true }
+    }
+}
+```
+
+That is the moment to ask the user for the PKCS#12 file (`.p12`, `.pfx`) they were given, and its
+password:
 
 ```swift
 do {
