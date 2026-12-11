@@ -209,7 +209,14 @@ public final class HATokenManager: @unchecked Sendable {
         switch nextRefresh() {
         case let .refused(reportingMissingRefreshToken):
             if reportingMissingRefreshToken {
-                await requireReauthentication(.missingRefreshToken)
+                await requireReauthentication(.missingRefreshToken) { [self] in
+                    // A login may have been stored while this waited for the main actor.
+                    guard storedToken.refreshToken.isEmpty else {
+                        state.mutate { $0.missingRefreshTokenReported = false }
+                        return false
+                    }
+                    return true
+                }
             }
             throw HATokenError.reauthenticationRequired
         case let .running(task):
@@ -395,9 +402,12 @@ public final class HATokenManager: @unchecked Sendable {
             logger.log(.error, "refresh token got error: \(error)")
 
             // A refusal of a session that a login has since replaced says nothing about the new one,
-            // so it must not send the user back to the login.
-            if let refusal, storedToken.refreshToken == tokenInfo.refreshToken {
-                await requireReauthentication(.refreshTokenRejected(refusal))
+            // so it must not send the user back to the login. Looked at on the main actor, where the
+            // callback runs, so that a login stored while this waited for it still counts.
+            if let refusal {
+                await requireReauthentication(.refreshTokenRejected(refusal)) { [self] in
+                    storedToken.refreshToken == tokenInfo.refreshToken
+                }
             }
 
             throw error
@@ -406,7 +416,16 @@ public final class HATokenManager: @unchecked Sendable {
 
     /// Runs the callback on the main actor and waits for it, so it has run by the time any caller
     /// learns that its token request failed.
-    private func requireReauthentication(_ reason: HAReauthenticationReason) async {
-        await onReauthenticationRequired?(reason)
+    /// - Parameter isStillTrue: asked on the main actor right before the callback, since getting
+    ///   there takes a moment in which the session may have been replaced.
+    private func requireReauthentication(
+        _ reason: HAReauthenticationReason,
+        if isStillTrue: @escaping @Sendable () -> Bool
+    ) async {
+        let callback = onReauthenticationRequired
+        await MainActor.run {
+            guard isStillTrue() else { return }
+            callback?(reason)
+        }
     }
 }

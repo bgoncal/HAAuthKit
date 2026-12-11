@@ -273,6 +273,53 @@ final class HATokenManagerTests: XCTestCase {
         XCTAssertEqual(store.read(), Self.reauthenticated)
     }
 
+    /// The callback runs on the main actor, and getting there takes a moment. A login stored in that
+    /// moment must not be answered with a request to log in.
+    func testLoginStoredWhileTheRefusalWaitsForTheMainActorIsNotAnsweredWithAPrompt() async {
+        let store = expiredStore()
+        let refresh = RefreshStub(.failure(HAAuthError.invalidGrant))
+        let manager = makeManager(store: store, refresh: refresh)
+        let main = BusyMainActor()
+        await main.occupy()
+
+        let pending = Task { try await manager.validToken() }
+        await waitUntil { refresh.requestCount == 1 }
+        // Long enough for the refusal to be queued behind the busy main actor.
+        try? await Task.sleep(nanoseconds: 100_000_000)
+        manager.store(Self.reauthenticated)
+        main.release()
+        _ = await assertThrows { try await pending.value }
+
+        XCTAssertEqual(reauthentication.reasons, [])
+        XCTAssertEqual(store.read(), Self.reauthenticated)
+    }
+
+    func testLoginStoredWhileTheMissingTokenReportWaitsForTheMainActorIsNotAnsweredWithAPrompt() async {
+        let store = HAInMemoryTokenStore()
+        let manager = makeManager(store: store, refresh: RefreshStub(.success(Self.refreshed)))
+        let main = BusyMainActor()
+        await main.occupy()
+
+        let pending = Task { try await manager.validToken() }
+        try? await Task.sleep(nanoseconds: 100_000_000)
+        manager.store(Self.reauthenticated)
+        main.release()
+        _ = await assertThrows { try await pending.value }
+        XCTAssertEqual(reauthentication.reasons, [])
+
+        // The session that login started can still lose its credentials, and that is reported.
+        store.update { $0 = nil }
+        _ = await assertThrows { try await manager.validToken() }
+        XCTAssertEqual(reauthentication.reasons, [.missingRefreshToken])
+    }
+
+    private func waitUntil(_ condition: () -> Bool) async {
+        let deadline = Date(timeIntervalSinceNow: 10)
+        while !condition(), Date() < deadline {
+            try? await Task.sleep(nanoseconds: 1_000_000)
+        }
+    }
+
     // MARK: - No refresh token
 
     /// With no request going out, the refusal is the only place the user can learn that a login is
