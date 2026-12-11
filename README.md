@@ -8,6 +8,7 @@ with no dependencies. It knows nothing about that app, so any project can add it
 
 - [Requirements](#requirements)
 - [Adding it to a project](#adding-it-to-a-project)
+- [What the app itself needs](#what-the-app-itself-needs)
 - [Quick start](#quick-start)
 - [Step by step](#step-by-step): [the client](#1-describe-your-app), [the login page](#2-show-the-login-page),
   [the tokens](#3-exchange-the-code-and-keep-the-tokens), [signed requests](#4-sign-requests),
@@ -38,7 +39,7 @@ the products your target needs.
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/bgoncal/HAAuthKit.git", from: "0.1.0"),
+    .package(url: "https://github.com/bgoncal/HAAuthKit.git", from: "0.2.0"),
 ],
 targets: [
     .target(name: "MyApp", dependencies: [
@@ -49,7 +50,28 @@ targets: [
 ```
 
 A target without a user interface (a watch app, a widget, a command-line tool) needs only
-`HAAuthKit`.
+`HAAuthKit`. `import HAAuthKitUI` brings `HAAuthKit` along, so a file that shows the login needs the
+one import.
+
+## What the app itself needs
+
+Little, and for most servers nothing. Checked with a new Xcode project (default settings, Swift 5
+and Swift 6 language modes) against a real Home Assistant:
+
+- **No URL scheme to register** when the login runs in the web view: the web view sees the redirect
+  itself. A custom scheme only has to be registered for a login in the system browser.
+- **No web page to host** when the redirect URI is on the client ID's own host; see
+  [Describe your app](#1-describe-your-app).
+- **Plain `http` works for `localhost`, IP addresses and `.local` names** as it is, which is how most
+  servers are reached at home. A plain `http` address of any other host name is refused by App
+  Transport Security until the app's Info.plist allows it (`NSAppTransportSecurity`). The login
+  page says so instead of staying blank, see `HALoginViewModel.loadError`.
+- **On a device, the first request to a server on the local network makes iOS ask for Local Network
+  access.** Give the prompt its explanation with `NSLocalNetworkUsageDescription`.
+- **A sandboxed Mac app needs Outgoing Connections (Client)**, for the web view and the token
+  requests alike.
+- **The Keychain store needs no entitlement.** Sharing the login with an extension takes a Keychain
+  access group, passed to `HAKeychainTokenStore(service:account:accessGroup:)`.
 
 ## Quick start
 
@@ -65,7 +87,7 @@ import SwiftUI
 final class HomeAssistantSession: ObservableObject {
     static let client = HAAuthClient(
         clientID: "https://example.com/myapp",
-        redirectURI: "myapp://auth-callback"
+        redirectURI: "https://example.com/myapp/auth-callback"
     )
 
     let serverURL: URL
@@ -139,7 +161,8 @@ The rest of this file explains each piece and what can be swapped.
 ### 1. Describe your app
 
 Home Assistant follows [IndieAuth](https://developers.home-assistant.io/docs/auth_api/), so there is
-nothing to register on the server. The client ID is the address of a web page you control, and the
+nothing to register on the server. The client ID is an address that stands for your app, which the
+login page shows to the user ("You're about to give https://example.com/myapp access…"), and the
 redirect URI is where the login page sends the authorization code.
 
 ```swift
@@ -147,13 +170,18 @@ import HAAuthKit
 
 let client = HAAuthClient(
     clientID: "https://example.com/myapp",
-    redirectURI: "myapp://auth-callback"
+    redirectURI: "https://example.com/myapp/auth-callback"
 )
 ```
 
-The server accepts a redirect URI that is on the client ID's own host. For the code to come back on
-a custom URL scheme instead, the page at the client ID has to advertise it, near the top of the
-page, since Home Assistant reads only its first 10 KB:
+Home Assistant accepts a redirect URI on the client ID's own host as it is, without looking at
+either address. In a web view that is all it takes: the redirect is recognized before it is loaded,
+so no page has to exist there, and nothing has to be registered in the app.
+
+A custom URL scheme (`myapp://auth-callback`), which a login in the system browser needs to get back
+to the app, is on another "host" than the client ID. Home Assistant then fetches the page at the
+client ID and accepts the redirect URI only if that page advertises it, near the top, since it
+reads only the first 10 KB:
 
 ```html
 <link rel="redirect_uri" href="myapp://auth-callback">
@@ -174,17 +202,20 @@ let login = HALoginViewModel(request: request)
 ```
 
 ```swift
-.sheet(isPresented: $isLoggingIn) {
+.sheet(item: $login) { login in     // @State var login: HALoginViewModel?
     HALoginView(viewModel: login)
 }
 ```
 
 `HALoginView` loads the page when it appears, covers it with a progress indicator while a page loads
-and once the login finished, and counts being dismissed without an outcome as a cancellation.
+and once the login finished, and counts being dismissed without an outcome as a cancellation. When
+the page cannot be loaded (the server is unreachable, its certificate is not trusted, the address is
+refused), it says why and offers to try again. One view model is one login attempt: make a new one
+for the next.
 
 - **Your own chrome around the page:** show `HALoginWebView(viewModel:)` instead and drive the view
-  model yourself with `startIfNeeded()`, `refresh()` and `cancel()`. `isLoading` and
-  `didCompleteLogin` are published for your progress indicator.
+  model yourself with `startIfNeeded()`, `refresh()` and `cancel()`. `isLoading`,
+  `didCompleteLogin` and `loadError` are published for your own progress and error states.
 - **A callback instead of `await`:** set `login.onCompletion`.
 - **A custom user agent or content mode:** pass a `WKWebViewConfiguration` to the view model.
 - **A self-signed certificate or a client certificate:** set `login.challengeHandler` (see
@@ -444,7 +475,7 @@ if tokens.isAnsweredByAnotherServer {
 | `HAAuthTransport` | How token requests are sent; `HAURLSessionAuthTransport` |
 | `HARefreshTokenHistory` | Detects two servers answering one address |
 | `HAAuthLogger` | Where the package reports what it does |
-| `HALoginViewModel` | Owns the login web view; `result()`, `onCompletion`, `challengeHandler` (`HAAuthKitUI`) |
+| `HALoginViewModel` | Owns the login web view; `result()`, `onCompletion`, `loadError`, `challengeHandler` (`HAAuthKitUI`) |
 | `HALoginView`, `HALoginWebView` | The ready-made login screen, and the bare web view (`HAAuthKitUI`) |
 
 Every public type and method carries a documentation comment, so Xcode's Quick Help has the details.

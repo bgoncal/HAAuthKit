@@ -9,8 +9,9 @@ import WebKit
 /// Home Assistant's login page is a web page on purpose: it carries whatever the server is set up
 /// with (several users, two-factor codes, trusted networks), which a native form could not follow.
 ///
-/// Use it from the main thread, like the web view it owns.
-open class HALoginViewModel: NSObject, ObservableObject, WKNavigationDelegate, WKUIDelegate {
+/// Use it from the main thread, like the web view it owns. One view model is one login attempt: make a
+/// new one for the next.
+open class HALoginViewModel: NSObject, ObservableObject, Identifiable, WKNavigationDelegate, WKUIDelegate {
     /// Answers an authentication challenge of the login page.
     public typealias ChallengeHandler = (URLAuthenticationChallenge)
         -> (URLSession.AuthChallengeDisposition, URLCredential?)
@@ -24,6 +25,12 @@ open class HALoginViewModel: NSObject, ObservableObject, WKNavigationDelegate, W
     /// True once the login page handed back control; what follows (exchanging the code) is the
     /// caller's, and a good moment to cover the web view with a progress indicator.
     @Published public private(set) var didCompleteLogin = false
+
+    /// Why the login page is not showing: the server could not be reached, its certificate was not
+    /// trusted, or the system refused the address (a plain `http` address of a public host name
+    /// needs an App Transport Security exception in the app's Info.plist). The login is still on;
+    /// `refresh()` tries again, and loading a page clears this.
+    @Published public private(set) var loadError: Error?
 
     /// The page the web view was on when the login finished. See `HALoginResult.resolvedServerURL`.
     public private(set) var resolvedServerURL: URL?
@@ -73,6 +80,7 @@ open class HALoginViewModel: NSObject, ObservableObject, WKNavigationDelegate, W
 
     /// Loads the login page again from the start.
     public func refresh() {
+        loadError = nil
         webView.load(URLRequest(url: request.url))
     }
 
@@ -92,6 +100,7 @@ open class HALoginViewModel: NSObject, ObservableObject, WKNavigationDelegate, W
     }
 
     /// Waits for the login to end. Throws `CancellationError` when it was cancelled.
+    @MainActor
     public func result() async throws -> HALoginResult {
         if let outcome {
             return try outcome.get()
@@ -104,6 +113,14 @@ open class HALoginViewModel: NSObject, ObservableObject, WKNavigationDelegate, W
     /// client's exact redirect URI.
     open func isCallback(_ url: URL) -> Bool {
         request.client.isCallback(url)
+    }
+
+    /// A navigation that was stopped on purpose rather than one that failed.
+    private static func isCancellation(_ error: Error) -> Bool {
+        let error = error as NSError
+        let frameLoadInterruptedByPolicyChange = 102
+        return (error.domain == NSURLErrorDomain && error.code == NSURLErrorCancelled)
+            || (error.domain == "WebKitErrorDomain" && error.code == frameLoadInterruptedByPolicyChange)
     }
 
     private func finish(_ result: Result<HALoginResult, Error>) {
@@ -128,6 +145,7 @@ open class HALoginViewModel: NSObject, ObservableObject, WKNavigationDelegate, W
 
     open func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
         isLoading = true
+        loadError = nil
     }
 
     open func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
@@ -141,6 +159,10 @@ open class HALoginViewModel: NSObject, ObservableObject, WKNavigationDelegate, W
     ) {
         // The page did not load, which `refresh()` may fix; the login is still on.
         isLoading = false
+
+        // Catching the callback cancels its navigation, which WebKit reports here as a failure too.
+        guard !isResolved, !Self.isCancellation(error) else { return }
+        loadError = error
     }
 
     open func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {

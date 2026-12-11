@@ -3,18 +3,20 @@ import HAAuthKit
 import SwiftUI
 
 /// The Home Assistant login page, ready to present: loads when it appears, covers itself with a
-/// progress indicator while a page loads and once the login finished, and counts being dismissed
-/// without an outcome as a cancellation.
+/// progress indicator while a page loads and once the login finished, says why when the page cannot
+/// be loaded and offers to try again, and counts being dismissed without an outcome as a cancellation.
 ///
 /// ```swift
-/// .sheet(isPresented: $isLoggingIn) {
-///     HALoginView(viewModel: viewModel)
-/// }
-/// .task {
-///     let code = try await viewModel.result().authorizationCode()
-///     let tokenInfo = try await api.token(authorizationCode: code, serverURL: viewModel.request.serverURL)
+/// .sheet(item: $login) { login in
+///     HALoginView(viewModel: login)
+///         .task {
+///             let code = try? await login.result().authorizationCode()
+///         }
 /// }
 /// ```
+///
+/// Its two pieces of text, "Can’t Load the Login Page" and "Try Again", are looked up in the app's
+/// own strings, which is where to translate them.
 public struct HALoginView: View {
     @ObservedObject private var viewModel: HALoginViewModel
     @Environment(\.openURL) private var openURL
@@ -26,7 +28,27 @@ public struct HALoginView: View {
     public var body: some View {
         HALoginWebView(viewModel: viewModel)
             .overlay {
-                if viewModel.isLoading || viewModel.didCompleteLogin {
+                if let loadError = viewModel.loadError {
+                    VStack(spacing: 12) {
+                        Image(systemName: "wifi.exclamationmark")
+                            .font(.largeTitle)
+                            .foregroundStyle(.secondary)
+                        Text("Can’t Load the Login Page")
+                            .font(.headline)
+                        Text(verbatim: loadError.localizedDescription)
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                        Button("Try Again") {
+                            viewModel.refresh()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .padding(.top, 4)
+                    }
+                    .padding(24)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(.background)
+                } else if viewModel.isLoading || viewModel.didCompleteLogin {
                     ZStack {
                         Rectangle()
                             .fill(.background)

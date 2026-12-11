@@ -153,6 +153,53 @@ final class HALoginViewModelTests: XCTestCase {
         XCTAssertFalse(viewModel.isResolved)
     }
 
+    /// A page that cannot be loaded would otherwise leave the user looking at a blank web view.
+    func testPageThatDidNotLoadSaysWhyUntilTheNextAttempt() {
+        viewModel.webView(viewModel.webView, didStartProvisionalNavigation: nil)
+        viewModel.webView(
+            viewModel.webView,
+            didFailProvisionalNavigation: nil,
+            withError: URLError(.cannotConnectToHost)
+        )
+        XCTAssertEqual((viewModel.loadError as? URLError)?.code, .cannotConnectToHost)
+
+        viewModel.webView(viewModel.webView, didStartProvisionalNavigation: nil)
+        XCTAssertNil(viewModel.loadError)
+
+        viewModel.webView(viewModel.webView, didFailProvisionalNavigation: nil, withError: URLError(.timedOut))
+        viewModel.refresh()
+        XCTAssertNil(viewModel.loadError)
+        viewModel.webView.stopLoading()
+    }
+
+    /// Catching the callback cancels its navigation, which WebKit reports as a failed one.
+    func testNavigationsStoppedOnPurposeAreNotLoadErrors() throws {
+        viewModel.webView(viewModel.webView, didFailProvisionalNavigation: nil, withError: URLError(.cancelled))
+        XCTAssertNil(viewModel.loadError)
+        viewModel.webView(
+            viewModel.webView,
+            didFailProvisionalNavigation: nil,
+            withError: NSError(domain: "WebKitErrorDomain", code: 102)
+        )
+        XCTAssertNil(viewModel.loadError)
+
+        _ = try navigate(to: "example://auth-callback?code=code_123")
+        viewModel.webView(
+            viewModel.webView,
+            didFailProvisionalNavigation: nil,
+            withError: URLError(.cannotConnectToHost)
+        )
+        XCTAssertNil(viewModel.loadError)
+    }
+
+    /// Each login attempt is a value of its own to SwiftUI, as `sheet(item:)` needs.
+    func testEachLoginHasAnIdentityOfItsOwn() throws {
+        let other = try HALoginViewModel(request: viewModel.request)
+
+        XCTAssertEqual(viewModel.id, viewModel.id)
+        XCTAssertNotEqual(viewModel.id, other.id)
+    }
+
     func testLoadingEndsWhenThePageFinished() {
         viewModel.webView(viewModel.webView, didStartProvisionalNavigation: nil)
         viewModel.webView(viewModel.webView, didFinish: nil)

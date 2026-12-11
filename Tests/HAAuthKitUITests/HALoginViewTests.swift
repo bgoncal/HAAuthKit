@@ -79,6 +79,24 @@ final class HALoginViewTests: XCTestCase {
         _ = window
     }
 
+    /// The server does not answer, so the page says so and offers another try instead of staying blank.
+    func testAnUnreachableServerIsReportedOnThePage() async throws {
+        let viewModel = try makeViewModel()
+
+        let window = try await show(HALoginView(viewModel: viewModel))
+        let deadline = Date(timeIntervalSinceNow: 30)
+        while viewModel.loadError == nil, Date() < deadline {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+
+        XCTAssertNotNil(viewModel.loadError)
+        XCTAssertFalse(viewModel.isResolved)
+        // Long enough for the page to draw its explanation.
+        try await Task.sleep(nanoseconds: 100_000_000)
+        viewModel.webView.stopLoading()
+        _ = window
+    }
+
     func testTheWebViewAloneDoesNotStartTheLogin() async throws {
         let viewModel = try makeViewModel()
 
