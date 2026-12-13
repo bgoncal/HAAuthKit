@@ -19,6 +19,7 @@ with no dependencies. It knows nothing about that app, so any project can add it
 - [Client certificates (mTLS) and self-signed servers](#client-certificates-mtls-and-self-signed-servers)
 - [Fitting it into an existing app](#fitting-it-into-an-existing-app)
 - [API at a glance](#api-at-a-glance)
+- [Example app](#example-app)
 - [Tests](#tests)
 
 ## Requirements
@@ -643,6 +644,14 @@ if tokens.isAnsweredByAnotherServer {
 | `HALoginView`, `HALoginWebView` | The ready-made login screen, and the bare web view (`HAAuthKitUI`) |
 
 Every public type and method carries a documentation comment, so Xcode's Quick Help has the details.
+
+## Example app
+
+[`Examples/HAAuthKitDemo`](Examples/HAAuthKitDemo) is a small SwiftUI app for iOS, macOS and
+visionOS that uses everything above: it logs in, keeps the session in the Keychain, signs a request,
+refreshes, signs out, and handles a server that needs to be trusted or asks for a client
+certificate. Open `Examples/HAAuthKitDemo/HAAuthKitDemo.xcodeproj` (Xcode 27 or newer) and run the
+`HAAuthKitDemo` scheme; it builds against this checkout of the package.
 
 ## Tests
 
